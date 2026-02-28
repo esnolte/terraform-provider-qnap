@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -26,7 +25,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/mohamed-mfarag/qnap-client-lib"
-	"gopkg.in/yaml.v2"
+	"gopkg.in/yaml.v3"
 )
 
 // Ensure the implementation satisfies the expected interfaces.
@@ -36,22 +35,25 @@ var (
 )
 
 type ComposeFile struct {
-	Version  string             `yaml:"version"`
+	Version  string             `yaml:"version,omitempty"`
 	Services map[string]Service `yaml:"services"`
 	Volumes  map[string]Volume  `yaml:"volumes,omitempty"`
 	Networks map[string]Network `yaml:"networks,omitempty"`
 }
 
+type EnvironmentMapOrList map[string]string
+type VolumeOrString map[string]string
+
 type Service struct {
-	Image       string            `yaml:"image,omitempty"`
-	Build       BuildConfig       `yaml:"build,omitempty"`
-	Command     string            `yaml:"command,omitempty"`
-	Ports       []string          `yaml:"ports,omitempty"`
-	Environment map[string]string `yaml:"environment,omitempty"`
-	Volumes     []string          `yaml:"volumes,omitempty"`
-	Networks    []string          `yaml:"networks,omitempty"`
-	DependsOn   []string          `yaml:"depends_on,omitempty"`
-	Restart     string            `yaml:"restart,omitempty"`
+	Image       string               `yaml:"image,omitempty"`
+	Build       BuildConfig          `yaml:"build,omitempty"`
+	Command     string               `yaml:"command,omitempty"`
+	Ports       []string             `yaml:"ports,omitempty"`
+	Environment EnvironmentMapOrList `yaml:"environment,omitempty"`
+	Volumes     []VolumeOrString     `yaml:"volumes,omitempty"`
+	Networks    []string             `yaml:"networks,omitempty"`
+	DependsOn   []string             `yaml:"depends_on,omitempty"`
+	Restart     string               `yaml:"restart,omitempty"`
 }
 
 type BuildConfig struct {
@@ -97,6 +99,82 @@ type DefaultURLModel struct {
 // appResource is the resource implementation.
 type appResource struct {
 	client *qnap.Client
+}
+
+func (v *VolumeOrString) UnmarshalYAML(value *yaml.Node) error {
+	// See https://docs.docker.com/reference/compose-file/services/#volumes
+
+	volume := map[string]string{}
+
+	// try to decode volume from map
+	if err := value.Decode(&volume); err == nil {
+		*v = volume
+		return nil
+	}
+
+	// try to decode volume from string
+	var s string
+	if err := value.Decode(&s); err != nil {
+		return err
+	}
+
+	parts := strings.Split(s, "=")
+	switch len(parts) {
+	case 1:
+		volume["type"] = "volume"
+		volume["source"] = parts[0]
+	case 2:
+		volume["type"] = "volume"
+		volume["source"] = parts[0]
+		volume["target"] = parts[1]
+	default:
+		volume["type"] = "volume"
+		volume["source"] = parts[0]
+		volume["target"] = parts[1]
+		for _, mode := range strings.Split(parts[2], ",") {
+			switch mode {
+			case "rw":
+				volume["read_only"] = "false"
+			case "ro":
+				volume["read_only"] = "true"
+			}
+		}
+	}
+
+	*v = volume
+	return nil
+}
+
+func (e *EnvironmentMapOrList) UnmarshalYAML(value *yaml.Node) error {
+	// Environment variables can be defined in a YAML map or in a YAML name=value list.
+	// In both formats, the value is optional.
+	// See https://docs.docker.com/reference/compose-file/services/#environment
+
+	env := map[string]string{}
+
+	// try to decode environment from map
+	if err := value.Decode(&env); err == nil {
+		*e = env
+		return nil
+	}
+
+	// try to decode environment from list
+	list := []string{}
+	if err := value.Decode(&list); err != nil {
+		return err
+	}
+
+	for _, item := range list {
+		pair := strings.SplitN(item, "=", 2)
+		switch len(pair) {
+		case 1:
+			env[pair[0]] = "" // TODO: "" or nil?  probably depends on what marshaler does
+		case 2:
+			env[pair[0]] = pair[1]
+		}
+	}
+	*e = env
+	return nil
 }
 
 // NewAppResource is a helper function to simplify the provider implementation.
@@ -373,31 +451,32 @@ func (r *appResource) Configure(ctx context.Context, req resource.ConfigureReque
 
 // Helper function to validate the YAML and convert it to String.
 func validateYAML(yamlData string) (string, error) {
-	var compose ComposeFile
-	err := yaml.Unmarshal([]byte(yamlData), &compose)
-	if err != nil {
-		return "", fmt.Errorf("invalid YAML: %w", err)
-	}
+	//var compose ComposeFile
+	//err := yaml.Unmarshal([]byte(yamlData), &compose)
+	//if err != nil {
+	//	return "", fmt.Errorf("invalid YAML: %w", err)
+	//}
+	//
+	////if compose.Version == "" {
+	////	return "", fmt.Errorf("missing required field: version")
+	////}
+	//if len(compose.Services) == 0 {
+	//	return "", fmt.Errorf("no services defined")
+	//}
+	//
+	//for serviceName, service := range compose.Services {
+	//	if service.Image == "" && service.Build.Context == "" {
+	//		return "", fmt.Errorf("service '%s' must have either an image or a build context", serviceName)
+	//	}
+	//}
 
-	if compose.Version == "" {
-		return "", fmt.Errorf("missing required field: version")
-	}
-	if len(compose.Services) == 0 {
-		return "", fmt.Errorf("no services defined")
-	}
+	//ValidatedYamlData, err := yaml.Marshal(compose)
+	//if err != nil {
+	//	return "", fmt.Errorf("error converting to YAMML: %w", err)
+	//}
 
-	for serviceName, service := range compose.Services {
-		if service.Image == "" && service.Build.Context == "" {
-			return "", fmt.Errorf("service '%s' must have either an image or a build context", serviceName)
-		}
-	}
-
-	ValidatedYamlData, err := yaml.Marshal(compose)
-	if err != nil {
-		return "", fmt.Errorf("error converting to YAMML: %w", err)
-	}
-
-	return string(ValidatedYamlData), nil
+	return yamlData, nil
+	//return string(ValidatedYamlData), nil
 }
 
 // Helper function to check if the error is due to the application not being found.
